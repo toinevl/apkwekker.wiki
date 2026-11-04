@@ -2,12 +2,15 @@
 
 ## Overzicht
 
-APKwekker gebruikt twee GitHub Actions workflows voor CI/CD:
+APKwekker gebruikt vijf GitHub Actions workflows voor CI/CD, monitoring en E2E:
 
 1. **`deploy-frontend.yml`** — Build frontend → deploy naar Azure Static Web Apps
-2. **`deploy-api.yml`** — Build API → zip → deploy naar Azure Functions (Flex Consumption)
+2. **`deploy-api.yml`** — Build API → zip → deploy naar Azure Functions (Flex Consumption) via scm `/api/publish`
+3. **`reminders-cron.yml`** — Dagelijks 06:30 UTC, triggert de herinneringenbatch via het geauthenticeerde endpoint
+4. **`liveness-check.yml`** — Dagelijks 07:30 UTC, checkt `/api/health` + reminder-heartbeat; opent alert-issue bij falen
+5. **`e2e.yml`** — Playwright E2E-suite tegen productie, op push naar `main`
 
-Beide triggeren op pushes naar `main` (path-filtered) en ondersteunen `workflow_dispatch`.
+Beide deploy-workflows triggeren op pushes naar `main` (path-filtered); alle vijf ondersteunen `workflow_dispatch`.
 
 ## Frontend deployment (`deploy-frontend.yml`)
 
@@ -30,7 +33,7 @@ Beide triggeren op pushes naar `main` (path-filtered) en ondersteunen `workflow_
 - **GitHub var:** `API_BASE_URL` — Function App base URL (bijv. `https://func-apkwekker.azurewebsites.net`)
 
 ### Live URL
-- **Frontend:** https://victorious-pebble-0f3357803.7.azurestaticapps.net
+- **Frontend:** https://apkwekker.com (canonieke host; apkwekker.autos en apkwekker.stoncoo.com 301'en erheen via Porkbun URL-forward)
 
 ## API deployment (`deploy-api.yml`)
 
@@ -44,40 +47,51 @@ Beide triggeren op pushes naar `main` (path-filtered) en ondersteunen `workflow_
 |---|---|
 | 1 | Checkout code |
 | 2 | Setup Node.js 20 |
-| 3 | `npm ci` + `npm test` (29 tests) + `npm run build` (tsc) |
+| 3 | `npm ci` + `npm test` (53 tests) + `npm run build` (tsc) |
 | 4 | `npm prune --omit=dev` (verwijder dev dependencies) |
 | 5 | Zip: `dist host.json package.json node_modules` (exclusief test files en .map) |
 | 6 | Azure login met service principal (`AZURE_CREDENTIALS`) |
-| 7 | `az functionapp deploy` (Flex Consumption, zip deploy) |
+| 7 | Zip upload via scm publishing credentials: `POST /api/publish` met `Content-Type: application/zip` |
 | 8 | Smoke test: wacht 60s (cold start), check `/api/health` + error path `/api/vehicle/XX` |
 
 ### Deployment methode
 
-**Flex Consumption (NIET publish-profile):**
+**Flex Consumption via scm `/api/publish` (NIET `az functionapp deploy`, NIET publish-profile):**
+`az functionapp deploy` is gebroken voor Flex Consumption (HTTP 415 — de CLI post `/api/publish` met `octet-stream`). De werkende route is een directe zip-upload met expliciete content-type:
 
 ```bash
-az functionapp deploy \
-  --resource-group rg-apkwekker \
-  --name func-apkwekker \
-  --src-path apkwekker-api.zip \
-  --type zip \
-  --async false
+az rest --method post \
+  --url "https://func-apkwekker.scm.azurewebsites.net/api/publish" \
+  --resource <aad-resource-scm> \
+  --headers "Content-Type=application/zip" \
+  --body @apkwekker-api.zip
 ```
+
+Let op: geen `|| true` in de workflow — een eerdere run was "groen" mét een gefaalde deploy.
 
 ### Vereisten
 - **GitHub secret:** `AZURE_CREDENTIALS` — Azure service principal JSON (Contributor op `rg-apkwekker`)
+- **GitHub secret:** `REMINDER_TRIGGER_SECRET` — high-entropy secret voor `/api/reminders/run` en `/api/reminders/status` (gesynced met app setting `REMINDER_TRIGGER_SECRET` via @secure Bicep-param)
 - Azure AD app: `apkwekker-ci` (service principal met Contributor role)
 
 ### Live URL
 - **API:** https://func-apkwekker.azurewebsites.net/api/health
+
+## Monitoring & E2E workflows
+
+| Workflow | Schema/trigger | Wat het doet |
+|---|---|---|
+| `reminders-cron.yml` | Dagelijks 06:30 UTC | Triggert `POST /api/reminders/run` met `x-trigger-secret` (native timer blijft als fallback op 07:00 UTC) |
+| `liveness-check.yml` | Dagelijks 07:30 UTC | Checkt `GET /api/health` + reminder-heartbeat (`/api/reminders/status`); opent automatisch een alert-issue bij falen |
+| `e2e.yml` | Push naar `main` | Playwright E2E-suite tegen productie (apkwekker.com); `workflow_dispatch` beschikbaar |
 
 ## Azure resources (rg-apkwekker, westeurope)
 
 | Resource | Naam | Tier |
 |---|---|---|
 | Resource Group | `rg-apkwekker` | — |
-| Static Web App | `swa-apkwekker` | Free |
-| Function App | `func-apkwekker` | Flex Consumption (FC1) |
+| Static Web App | `swa-apkwekker` | Free (custom hostname: apkwekker.com) |
+| Function App | `func-apkwekker` | Flex Consumption (FC1, 8 functies) |
 | Server Farm | `plan-apkwekker` | FC1 (FlexConsumption) |
 | Storage Account | `stapkwekkerhg76gbqfrdhiq` | Standard LRS |
 | Communication Services | `acs-apkwekker` | — |
@@ -93,9 +107,9 @@ Bicep templates in `infra/`:
 # Deploy alle resources
 az deployment group create -g rg-apkwekker -f infra/main.bicep
 
-# Met custom CORS origins
+# CORS-origins volgen automatisch allowedOrigins (één bron van waarheid — geen handmatige az-wijzigingen)
 az deployment group create -g rg-apkwekker -f infra/main.bicep \
-  --parameters corsAllowedOrigins='["https://victorious-pebble-0f3357803.7.azurestaticapps.net"]'
+  --parameters allowedOrigins='["https://apkwekker.com","https://victorious-pebble-0f3357803.7.azurestaticapps.net"]'
 ```
 
 ### Bicep parameters
@@ -104,7 +118,8 @@ az deployment group create -g rg-apkwekker -f infra/main.bicep \
 |---|---|---|
 | `baseName` | `apkwekker` | Basisnaam voor alle resources |
 | `location` | `westeurope` | Regio voor compute/storage |
-| `corsAllowedOrigins` | `[]` | Toegestane CORS origins voor Function App |
+| `allowedOrigins` | (2 origins) | Toegestane CORS origins; `corsAllowedOrigins` (platform) volgt automatisch = `allowedOrigins` (voorkomt config-drift) |
+| `reminderTriggerSecret` | `@secure()` | Secret voor `/api/reminders/*` (app setting `REMINDER_TRIGGER_SECRET`) |
 
 ## Development
 
@@ -112,7 +127,7 @@ az deployment group create -g rg-apkwekker -f infra/main.bicep \
 # API
 cd api
 npm install
-npm test          # 29 unit tests
+npm test          # 53 unit tests
 npm run build     # TypeScript compile (tsc)
 
 # Frontend

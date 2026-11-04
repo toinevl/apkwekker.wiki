@@ -47,4 +47,4 @@
 
 ## Kosten
 
-€0 advertentiebudget. Enige kosten: hosting (~€10–15/mnd) en optioneel domein apkwekker.nl (~€10/jaar) — sterk aanbevolen voor SEO en e-mail-deliverability (eigen SPF/DKIM domein i.p.v. Azure managed domain).
+€0 advertentiebudget. Enige kosten: hosting (~€10–15/mnd). **Canoniek domein is inmiddels live: apkwekker.com** (apkwekker.autos en apkwekker.stoncoo.com 301'en erheen) — eigen domein + SPF/DKIM/DMARC voor e-mail-deliverability is gerealiseerd op het ACS-maildomein `notif.apkwekker.autos`.

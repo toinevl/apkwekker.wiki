@@ -5,7 +5,7 @@
 APKwekker is een serverless webapplicie op Azure met drie hoofdcomponenten:
 
 1. **Frontend** — Statische site (Vite + TypeScript), gehost op Azure Static Web Apps (Free tier)
-2. **API** — Azure Functions v4 (Node 20, TypeScript) op Flex Consumption, cross-origin aangeroepen (platform CORS)
+2. **API** — Azure Functions v4 (Node 20, TypeScript) op Flex Consumption, cross-origin aangeroepen (platform-CORS via `corsAllowedOrigins` + app-level CORS, beide uit Bicep — één bron van waarheid)
 3. **Data & Integraties** — Azure Table Storage (abonnementen), RDW Open Data API (voertuigdata, geen API-key nodig), Azure Communication Services (e-mail)
 
 ```
@@ -24,7 +24,9 @@ APKwekker is een serverless webapplicie op Azure met drie hoofdcomponenten:
 │  subscribe.ts → POST /api/subscribe → double opt-in e-mail        │
 │  confirm.ts   → GET /api/confirm?token=                           │
 │  unsubscribe  → GET /api/unsubscribe?token=                       │
-│  sendReminders → Timer 07:00 UTC → T-60/T-30/T-7 herinneringen   │
+│  remindersRun → POST /api/reminders/run (x-trigger-secret)        │
+│  remindersStatus → GET /api/reminders/status (x-trigger-secret)   │
+│  sendReminders → Timer 07:00 UTC (fallback) → T-60/T-30/T-7       │
 └──────┬──────────────────┬──────────────────────┬─────────────────┘
        │                  │                       │
        ▼                  ▼                       ▼
@@ -58,14 +60,18 @@ APKwekker is een serverless webapplicie op Azure met drie hoofdcomponenten:
 | `subscribe` | `POST /api/subscribe` | Aanmelden met kenteken + e-mail → double opt-in bevestigingsmail via ACS |
 | `confirm` | `GET /api/confirm?token=` | Bevestigt abonnement (status: pending → confirmed) |
 | `unsubscribe` | `GET /api/unsubscribe?token=` | Eén-klik uitschrijven (verwijdert entity) |
-| `sendReminders` | Timer `0 0 7 * * *` (07:00 UTC) | Stuurt herinneringen op T-60, T-30, T-7 vóór APK-vervaldatum |
+| `remindersRun` | `POST /api/reminders/run` | Herinneringenbatch handmatig triggeren (auth: `x-trigger-secret`, timing-safe, 503 fail-closed) |
+| `remindersStatus` | `GET /api/reminders/status` | Laatste 7 heartbeat-rijen uit `runs`-tabel (auth: `x-trigger-secret`) |
+| `sendReminders` | Timer `0 0 7 * * *` (07:00 UTC, fallback) | Stuurt herinneringen op T-60, T-30, T-7 vóór APK-vervaldatum |
+
+8 functies geregistreerd op `func-apkwekker`.
 
 ### Libraries (`api/src/lib/`)
 
 | Bestand | Functie |
 |---|---|
 | `config.ts` | `baseUrl()` en `frontendUrl()` uit environment variables |
-| `cors.ts` | Platform CORS handling (`withCors`, `handlePreflight`) |
+| `cors.ts` | Platform CORS handling (`withCors`, `handlePreflight`); origins uit `ALLOWED_ORIGINS`, gelijk gehouden met platform-CORS via Bicep |
 | `emailClient.ts` | Azure Communication Services e-mail sender |
 | `kenteken.ts` | Kenteken normalisatie (`XX-99-XX` formaat), validatie, formatting |
 | `rateLimit.ts` | In-memory rate limiter (5 aanvragen/uur per IP, per-instance) |
@@ -79,6 +85,13 @@ APKwekker is een serverless webapplicie op Azure met drie hoofdcomponenten:
 |---|---|---|---|
 | Sleutel | `kenteken` (genormaliseerd) | `sha256(email)` hex | — |
 | Velden | | | `email`, `kenteken`, `apkDate`, `status` (pending/confirmed), `confirmToken`, `unsubscribeToken`, `createdAt`, `confirmedAt`, `remindersSent` |
+
+### Data model — `runs` table (heartbeat)
+
+| Eigenschap | Waarde |
+|---|---|
+| Doel | Heartbeat per herinneringsrun (door `remindersRun`/`remindersStatus` geschreven/gelezen; fail-open) |
+| Gebruik | `/api/reminders/status` toont de laatste 7 rijen; `liveness-check.yml` controleert de heartbeat dagelijks |
 
 ### Herinneringslogica (`sendReminders`)
 
@@ -117,7 +130,7 @@ Alle resources in dedicated resource group `rg-apkwekker` (westeurope), geen sha
 - **Scale:** max 40 instances, 2048 MB geheugen per instance
 - **HTTPS only:** ja
 - **Deployment storage:** blob container `function-releases`
-- **App settings:** `AzureWebJobsStorage`, `DEPLOYMENT_STORAGE_CONNECTION_STRING`, `APPLICATIONINSIGHTS_CONNECTION_STRING`, `STORAGE_CONNECTION`
+- **App settings:** `AzureWebJobsStorage`, `DEPLOYMENT_STORAGE_CONNECTION_STRING`, `APPLICATIONINSIGHTS_CONNECTION_STRING`, `STORAGE_CONNECTION`, `REMINDER_TRIGGER_SECRET` (@secure), `FRONTEND_URL`, `ALLOWED_ORIGINS`
 
 ## Privacy & GDPR
 
